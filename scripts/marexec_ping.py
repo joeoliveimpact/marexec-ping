@@ -23,7 +23,7 @@
 #        python3 marexec_ping.py --team "Marco - Exec" --waiting "Waiting on Joe's Team"
 #        python3 marexec_ping.py --selftest   (offline checks, no network)
 # Exit 2 = the Linear sign-in is missing or expired: run --login again.
-import argparse, base64, hashlib, http.server, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request, webbrowser
+import argparse, base64, hashlib, http.server, json, os, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from datetime import datetime, timedelta, timezone
 
 HOME = os.environ.get("MAREXEC_PING_HOME") or os.path.join(os.path.expanduser("~"), ".marexec-ping")
@@ -149,6 +149,181 @@ class Auth:
         self.save()
 
 
+# 0.3.1: Linear serves two sets of tool names, and a connection gets one of them. Every call site
+# here keeps the old snake_case names. Names.uses_new() asks the connection once which tools it has:
+# any old name listed means the old set, sent unchanged (exactly as before). A connection that lists
+# only the new PascalCase set goes through NewSet (ported from arrex-ping 0.4.2): issues are reached
+# by their uuid, comments are read through the issue, a status move needs the state's id. A new-set
+# tool this script needs that is missing is refused before anything is sent.
+OLD_OPS = ("whoami", "list_issues", "list_comments", "get_issue", "save_comment", "save_issue")
+NEEDS = {"whoami": ["GetCurrentUser"], "list_issues": ["SearchEntities", "ListIssues"],
+         "list_comments": ["RetrieveEntities"], "get_issue": ["RetrieveEntities"],
+         "save_comment": ["RetrieveEntities", "PostComment"], "save_issue": ["RetrieveEntities", "UpdateIssue"]}
+
+
+def split(name):
+    """A tool name back into (connector, old name): "Linear_list_issues" or, on Linear's own server, "list_issues"."""
+    for op in OLD_OPS:
+        if name == op:
+            return "", op
+        if name.endswith("_" + op):
+            return name[:-len(op) - 1], op
+    return "", name
+
+
+class Names:
+    def __init__(self, list_tools):
+        self._list, self._tools = list_tools, None
+
+    def tools(self):
+        if self._tools is None:
+            try:
+                self._tools = {t["name"] for t in self._list()}
+            except Exception:
+                self._tools = set()  # no tool list: behave exactly as before (old names)
+        return self._tools
+
+    def uses_new(self, name):
+        """True when this call must go through NewSet. Raises (nothing sent) when the connection shows
+        the new set but lacks a tool this call needs."""
+        conn, op = split(name)
+        tools = self.tools()
+        if op not in OLD_OPS or not tools or name in tools:
+            return False
+        if any(tool(conn, o) in tools for o in OLD_OPS):
+            return False  # old names listed: a missing one is a cut list, not a switch
+        if not any(tool(conn, n) in tools for need in NEEDS.values() for n in need):
+            return False  # no sign of the new set either: send the old name as before
+        missing = [n for n in NEEDS[op] if tool(conn, n) not in tools]
+        if missing:
+            raise RuntimeError(f"new Linear tools: {', '.join(missing)} not on this connection: nothing was sent")
+        return True
+
+
+def _new_comment(c):
+    """A new-set comment in the old shape; the duplicate check and Post's confirm need id, time, author."""
+    if not (isinstance(c, dict) and c.get("id") and c.get("createdAt") and (c.get("author") or {}).get("id")):
+        raise RuntimeError("a new-set comment came without its id, createdAt or author id")
+    return {"id": c["id"], "body": _stored(c.get("body")), "createdAt": c["createdAt"],
+            "author": {"id": c["author"]["id"], "name": c["author"].get("name")}, "quotedText": c.get("quotedText")}
+
+
+def _new_issue(i):
+    if not isinstance(i, dict) or not i.get("identifier"):
+        raise RuntimeError("a new-set issue came without its identifier")
+    if isinstance(i.get("status"), dict):
+        s = i["status"]
+        i = dict(i, status=s.get("name"), statusType=i.get("statusType") or s.get("type"))
+    if "status" in i and not (isinstance(i["status"], str) and i.get("statusType")):
+        raise RuntimeError("the new set gave a status with no name or type: a closed issue could read as open")
+    out = dict(i, id=i["identifier"], uuid=i.get("id"))
+    if isinstance(i.get("creator"), dict):
+        out["createdById"] = i["creator"].get("id")
+    return out
+
+
+def _since_date(v):
+    """ListIssues filters by day or duration, not by time: widen an ISO time to the day before."""
+    if not v or str(v).startswith(("-P", "P")):
+        return v
+    d = datetime.fromisoformat(str(v).replace("Z", "+00:00")) - timedelta(days=1)
+    return d.date().isoformat()
+
+
+class NewSet:
+    """The old calls, answered with Linear's newer tools and given back in the old shapes."""
+    def __init__(self, conn, raw):
+        self.conn, self.raw, self._team, self._uuid = conn, raw, {}, {}
+
+    def t(self, name, args, lenient=False):
+        return self.raw(tool(self.conn, name), args, lenient)
+
+    def retrieve(self, ident, select):
+        r = self.t("RetrieveEntities", {"entities": [{"type": "Issue", "id": ident}], "selectByType": {"Issue": select}})
+        es = (r or {}).get("entities") or []
+        if len(es) != 1 or es[0].get("trashed"):
+            raise RuntimeError(f"issue {ident} not found")
+        if es[0].get("identifier") and str(es[0]["identifier"]).upper() != str(ident).upper():
+            raise RuntimeError(f"asked for {ident}, Linear gave {es[0]['identifier']}")
+        if es[0].get("id"):
+            self._uuid[ident] = es[0]["id"]
+        return es[0]
+
+    def uuid(self, ident):
+        return self._uuid.get(ident) or self.retrieve(ident, {"identifier": True})["id"]
+
+    def team_id(self, name):
+        if name not in self._team:
+            r = self.t("SearchEntities", {"entityType": "Team", "queries": [name]})
+            hits = [x for x in (r or {}).get("results") or []
+                    if x.get("name") == name or str(x.get("name", "")).endswith(f" \u203a {name}") or x.get("key") == name]
+            if len(hits) != 1:
+                raise RuntimeError(f"team {name!r}: {len(hits)} matches on the new tools")
+            self._team[name] = hits[0]["id"]
+        return self._team[name]
+
+    def run(self, op, args):
+        if op == "whoami":
+            uid = ((self.t("GetCurrentUser", {}) or {}).get("user") or {}).get("id")
+            if not uid:
+                raise RuntimeError("GetCurrentUser gave no user id")
+            return {"user": {"id": uid}}
+        if op == "list_issues":
+            skip = int(args.get("cursor") or 0)
+            q = {"view": {"type": "Team", "teamId": self.team_id(args["team"]), "facet": "all"},
+                 "limit": min(int(args.get("limit") or 50), 50), "skip": skip, "orderBy": "updatedAt",
+                 "select": {"identifier": True, "title": True, "status": True, "statusType": True,
+                            "updatedAt": True, "createdAt": True, "creator": True}}
+            if args.get("updatedAt"):
+                q["filter"] = {"updatedAt": {"$after": _since_date(args["updatedAt"])}}
+            r = self.t("ListIssues", q) or {}
+            items, total = r.get("issues"), r.get("totalCount")
+            if (r.get("page") or {}).get("offset", skip) != skip:
+                raise RuntimeError("ListIssues ignored skip: refusing a page that would repeat")
+            if not isinstance(items, list) or not isinstance(total, int):
+                raise RuntimeError("the ListIssues reply has no issues list or totalCount")
+            nxt = skip + len(items)
+            return {"issues": [_new_issue(i) for i in items], "hasNextPage": bool(items) and nxt < total, "cursor": str(nxt)}
+        if op == "list_comments":
+            # Comments come oldest first, in windows: read them all, then give the newest first.
+            out, off = [], 0
+            while True:
+                e = self.retrieve(args["issueId"], {"comments": {"offset": off, "limit": 50, "select": {
+                    "id": True, "body": True, "createdAt": True, "author": True, "quotedText": True}}})
+                w = e.get("comments") or {}
+                items, page = w.get("items"), w.get("page") or {}
+                if not isinstance(items, list):
+                    raise RuntimeError("the comments reply has no items list")
+                out += [_new_comment(c) for c in items]
+                if not page.get("hasMore") or not items:
+                    break
+                if off > 5000:
+                    raise RuntimeError(f"{args['issueId']}: more than 5000 comments; not read in part")
+                off += len(items)
+            out.sort(key=lambda c: c["createdAt"], reverse=True)
+            lim = args.get("limit") if args.get("orderBy") else None  # a scan pages through all of them
+            return {"comments": out[:lim] if lim else out, "hasNextPage": False, "cursor": None}
+        if op == "get_issue":
+            fields = args.get("fields") or ["title", "description", "status", "statusType"]
+            sel = {f: True for f in ["identifier", "title", *fields]}
+            return _new_issue(self.retrieve(args["id"], sel))
+        if op == "save_comment":
+            if set(args) != {"issueId", "body"}:
+                raise RuntimeError("only a new comment is translated, never an edit: nothing was sent")
+            self.t("PostComment", {"target": {"type": "Issue", "id": self.uuid(args["issueId"])}, "body": args["body"]}, lenient=True)
+            return {}  # its reply is not trusted as the comment's id: Post confirms on a re-read
+        if op == "save_issue":
+            if set(args) != {"id", "state"}:
+                raise RuntimeError("only a status move is translated: nothing was sent")
+            e = self.retrieve(args["id"], {"identifier": True, "team": {"select": {"issueStates": {"select": {"id": True, "name": True}}}}})
+            states = [s for s in ((e.get("team") or {}).get("issueStates") or []) if s.get("name") == args["state"]]
+            if len(states) != 1:
+                raise RuntimeError(f"status {args['state']!r}: {len(states)} matches on this team: nothing was sent")
+            self.t("UpdateIssue", {"issue": {"id": e["id"]}, "state": {"id": states[0]["id"]}}, lenient=True)
+            return {}
+        raise RuntimeError(f"{op} is not mapped")
+
+
 class Mcp:
     """MCP over Streamable HTTP. auth=None is Aperture mode: no header, Aperture trusts the tailnet."""
     def __init__(self, url, auth=None, opener=None):
@@ -159,6 +334,17 @@ class Mcp:
             "clientInfo": {"name": "marexec-ping", "version": "0.3"}}})
         self.proto = ((r or {}).get("result") or {}).get("protocolVersion")
         self._rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.names = Names(self.list_tools)
+
+    def list_tools(self):
+        out, cursor = [], None
+        while True:
+            res = self._rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                             "params": {"cursor": cursor} if cursor else {}})
+            out += res["result"]["tools"]
+            cursor = res["result"].get("nextCursor")
+            if not cursor or len(out) > 5000:  # a cursor that never ends must not hang the check
+                return out
 
     def _rpc(self, obj, retry=True):
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": UA["User-Agent"]}
@@ -184,12 +370,34 @@ class Mcp:
             t = [l[5:] for l in t.splitlines() if l.startswith("data:")][-1]
         return json.loads(t) if t.strip() else None
 
-    def call(self, tool, args):
+    def call(self, name, args, lenient=False):
+        """lenient: an answer that is not JSON comes back as None instead of raising (a tool error still raises)."""
+        if self.names.uses_new(name):
+            conn, op = split(name)
+            return NewSet(conn, self.raw).run(op, args)
+        return self.raw(name, args, lenient)
+
+    def raw(self, tool, args, lenient=False):
         res = self._rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                          "params": {"name": tool, "arguments": args}})
         if res.get("error") or res["result"].get("isError"):
             raise RuntimeError(f"{tool} failed")  # no response text: it may hold data
-        return json.loads("".join(c.get("text", "") for c in res["result"]["content"]))
+        # On the MCP version this script speaks, the newer tools send the JSON here and only YAML as text.
+        if isinstance(res["result"].get("structuredContent"), dict):
+            return res["result"]["structuredContent"]
+        try:
+            parts = [c.get("text", "") for c in res["result"]["content"]]
+            # 0.3.1: the newer tools send each reply twice, a YAML copy then a JSON one: take the JSON part.
+            js = [p for p in parts if p.lstrip()[:1] in ("{", "[")] if len(parts) > 1 else []
+            try:
+                out = json.loads(js[-1]) if js else json.loads("".join(parts))
+            except ValueError:
+                out = json.loads("".join(parts))
+        except ValueError:
+            if lenient:
+                return None
+            raise
+        return out
 
     def all_pages(self, tool, args, key):
         out, cursor = [], None
@@ -350,20 +558,60 @@ def run(a):
     print(json.dumps({"pings": pings, "issues": open_, "answered": answered}))
 
 
-def write(a):
-    ap = connect(a)
+def posted_id(answer, newest, body, issue, old=(), me=None):
+    """0.3.1: the new comment's id, confirmed. The id comes from Linear's answer to save_comment, or,
+    if the answer has none, from a newest comment with this exact text. Then a fresh read of the
+    issue's newest comments must hold that id; anything less raises, so a Post never looks done
+    when nothing landed."""
+    a = answer if isinstance(answer, dict) else {}
+    cid = a.get("id") or (a.get("comment") or {}).get("id")
+    if not cid:
+        # old: ids already there before the post, so an earlier comment with the same text never confirms it.
+        cs = newest()
+        cid = next((c.get("id") for c in cs if c.get("id") and c.get("id") not in old and same_text(c.get("body"), body)), None)
+        if not cid and me:
+            # 0.3.1: Linear may store the text changed in a way we don't undo. Exactly one new comment
+            # by this login since the read before the post is ours; zero or two is never guessed.
+            uid = me() if callable(me) else me
+            new = [c.get("id") for c in cs if c.get("id") and c.get("id") not in old and (c.get("author") or {}).get("id") == uid]
+            cid = new[0] if len(new) == 1 else None
+        if not cid:
+            raise RuntimeError(f"Linear did not confirm the comment on {issue}")
+    if not any(c.get("id") == cid for c in newest()):
+        raise RuntimeError(f"posted but not found on re-read ({issue})")
+    return cid
+
+
+def _stored(s):
+    """Text as Linear stores it, undone: issue mentions back to their id, markdown escapes removed."""
+    s = re.sub(r'<(?:issue|user|project|document)\b[^>]*\blabel="([^"]*)"[^>]*/>', r"\1", s or "")
+    return re.sub(r"\\([\\`*_{}\[\]()#+\-.!>|~])", r"\1", s)
+
+
+def same_text(a, b):
+    """Equal once spacing and line breaks are ignored (Linear may tidy whitespace in a stored comment),
+    and once Linear's own escapes and issue tags are undone (0.3.1)."""
+    return " ".join(_stored(a).split()) == " ".join(_stored(b).split())
+
+
+def write(a, ap=None):
+    ap = ap or connect(a)
     if a.post:
         body = sys.stdin.read().strip()
         if not body:
             raise ValueError("empty comment")
         # The same text already on the issue (a double click, a second session) is not posted twice.
-        recent = ap.call(tool(a.connector, "list_comments"), {"issueId": a.post, "limit": 10})["comments"]
-        if any((c.get("body") or "").strip() == body for c in recent):
+        newest = lambda: ap.call(tool(a.connector, "list_comments"),
+                                 {"issueId": a.post, "limit": 20, "orderBy": "createdAt"})["comments"]
+        recent = newest()
+        if any(same_text(c.get("body"), body) for c in recent[:10]):
             print(json.dumps({"ok": True, "duplicate": True}))
             return
-        ap.call(tool(a.connector, "save_comment"), {"issueId": a.post, "body": body})
+        answer = ap.call(tool(a.connector, "save_comment"), {"issueId": a.post, "body": body}, lenient=True)
+        me = lambda: ap.call(tool(a.connector, "whoami"), {})["user"]["id"]  # asked only if the text doesn't match
+        posted_id(answer, newest, body, a.post, {c.get("id") for c in recent}, me)  # raises unless it is really there
     else:
-        ap.call(tool(a.connector, "save_issue"), {"id": a.move, "state": a.status})
+        ap.call(tool(a.connector, "save_issue"), {"id": a.move, "state": a.status}, lenient=True)
     print(json.dumps({"ok": True}))
 
 
@@ -487,7 +735,183 @@ def selftest():
             assert ap.auth is None and sent and all(b is None for _, b, _ in sent), "Aperture mode sends no Bearer"
         finally:
             Auth.path = old_path
+    def must_fail(f, why):
+        try:
+            f()
+        except RuntimeError as e:
+            assert why in str(e), e
+            return
+        raise AssertionError(f"expected a failure: {why}")
+    names_selftest(must_fail)
     print("selftest ok")
+
+
+def names_selftest(must_fail):
+    """0.3.1: both Linear tool sets, with a connector prefix and bare. Reply shapes mirror the real ones; the data is made up."""
+    import argparse as _ap, io
+    OLDT = [{"name": f"Linear_{o}"} for o in OLD_OPS]
+    NEWN = ["GetCurrentUser", "SearchEntities", "ListIssues", "RetrieveEntities", "PostComment", "UpdateIssue", "ListTeams"]
+    NEWT = [{"name": f"Linear_{x}"} for x in NEWN]
+    n = lambda tools: Names(lambda: tools)
+    # Which set: any old name means old; only new names means new; neither or no list means old.
+    for op in OLD_OPS:
+        assert not n(OLDT).uses_new(f"Linear_{op}") and not n(OLDT + NEWT).uses_new(f"Linear_{op}"), op
+        assert n(NEWT).uses_new(f"Linear_{op}"), op
+    assert not n([{"name": "Linear_list_issues"}] + NEWT).uses_new("Linear_save_comment"), "any old name: old set"
+    assert not n([{"name": "Other_x"}]).uses_new("Linear_save_comment"), "no new set seen: as before"
+    assert not n([{"name": "Linearjoe_PostComment"}]).uses_new("Linear_save_comment"), "another connection's names don't count"
+    def broken():
+        raise OSError("no list")
+    assert not Names(broken).uses_new("Linear_save_comment"), "no tool list: as before"
+    assert not n(NEWT).uses_new("Linear_list_teams"), "a call the pane never makes passes"
+    must_fail(lambda: n([x for x in NEWT if x["name"] != "Linear_PostComment"]).uses_new("Linear_save_comment"), "nothing was sent")
+    # A fake new-set connection whose replies have the real shapes.
+    U, ME, MAR, TEAM = "issue-uuid", "me-uuid", "marco-uuid", "team-uuid"
+    STATES = [{"id": "s-done", "name": "Done"}, {"id": "s-mar", "name": "Waiting on Marco's Team"}, {"id": "s-joe", "name": "Waiting on Joe's Team"}]
+    stored = [{"id": f"c{k}", "createdAt": f"2026-12-{10 + k // 24:02d}T{k % 24:02d}:00:00.000Z", "author": {"id": MAR, "name": "Marco", "type": "User"},
+               "body": f"\\[Marco's agent\\] note {k}", "quotedText": None, "replies": []} for k in range(60)]
+    sent = []
+    def raw(name, args, lenient=False):
+        sent.append((name, args))
+        if name == "Linear_GetCurrentUser":
+            return {"user": {"id": ME, "name": "Joe", "status": "active"}}
+        if name == "Linear_SearchEntities":
+            return {"results": [{"id": TEAM, "key": "MAREXEC", "name": "Client Work \u203a Marco - Exec", "type": "Team"},
+                                {"id": "other", "key": "JOE", "name": "Joe", "type": "Team"}]}
+        if name == "Linear_ListIssues":
+            sk, lim = args["skip"], args["limit"]
+            allx = [{"id": f"u{k}", "identifier": f"MAREXEC-{k}", "title": "t", "status": "Waiting on Joe's Team", "statusType": "started",
+                     "updatedAt": "2026-12-21T16:23:27.453Z", "createdAt": "2026-12-01T16:47:27.823Z", "creator": {"id": MAR, "name": "Marco"}} for k in range(70)]
+            return {"issues": allx[sk:sk + lim], "page": {"count": len(allx[sk:sk + lim]), "offset": sk}, "totalCount": 70}
+        if name == "Linear_RetrieveEntities":
+            sel = args["selectByType"]["Issue"]
+            e = {"entityName": "Issue", "id": U, "identifier": "MAREXEC-76", "type": "Issue"}
+            if "comments" in sel:
+                off, lim = sel["comments"]["offset"], sel["comments"]["limit"]
+                w = stored[off:off + lim]
+                e["comments"] = {"items": w, "page": {"count": len(w), "hasMore": off + lim < len(stored), "offset": off, "totalCount": len(stored)}}
+            if "team" in sel:
+                e["team"] = {"id": TEAM, "issueStates": STATES}
+            if "status" in sel:
+                e.update(status="Waiting on Joe's Team", statusType="started", title="T", description="D")
+            return {"entities": [e]}
+        if name == "Linear_PostComment":
+            stored.append({"id": "c-new", "createdAt": "2026-12-21T18:00:00.000Z", "author": {"id": ME, "name": "Joe"},
+                           "body": args["body"].replace("[", "\\[").replace("]", "\\]").replace("MAREXEC-5", '<issue id="x" label="MAREXEC-5" href="h" />'),
+                           "quotedText": None})
+            return {"id": "ISSUE-OR-COMMENT-UNKNOWN"}
+        if name == "Linear_UpdateIssue":
+            return {"issue": {"id": args["issue"]["id"]}}
+        raise AssertionError(name)
+    ns = NewSet("Linear", raw)
+    assert ns.run("whoami", {}) == {"user": {"id": ME}}
+    pages = []
+    cur = None
+    while True:
+        pg = ns.run("list_issues", dict({"team": "Marco - Exec", "limit": 250, "updatedAt": "2026-12-21T16:00:00+00:00"}, **({"cursor": cur} if cur else {})))
+        pages.append(pg)
+        if not pg["hasNextPage"]:
+            break
+        cur = pg["cursor"]
+    allis = [i for p in pages for i in p["issues"]]
+    assert len(allis) == 70 and len(pages) == 2 and allis[0]["id"] == "MAREXEC-0" and allis[0]["createdById"] == MAR, (len(allis), len(pages))
+    q = [a for nm, a in sent if nm == "Linear_ListIssues"][0]
+    assert q["view"] == {"type": "Team", "teamId": TEAM, "facet": "all"} and q["filter"] == {"updatedAt": {"$after": "2026-12-20"}} and q["limit"] == 50
+    must_fail(lambda: NewSet("Linear", lambda nm, a, l=False: {"results": []} if nm.endswith("SearchEntities") else {}).run(
+        "list_issues", {"team": "Marco - Exec"}), "0 matches")
+    cs = ns.run("list_comments", {"issueId": "MAREXEC-76", "limit": 20, "orderBy": "createdAt"})["comments"]
+    assert len(cs) == 20 and cs[0]["id"] == "c59" and cs[0]["author"]["id"] == MAR, "all windows read, newest first"
+    assert len(ns.run("list_comments", {"issueId": "MAREXEC-76", "limit": 250})["comments"]) == 60
+    i = ns.run("get_issue", {"id": "MAREXEC-76", "fields": ["status", "statusType"]})
+    assert (i["id"], i["status"], i["statusType"], i["uuid"]) == ("MAREXEC-76", "Waiting on Joe's Team", "started", U), i
+    must_fail(lambda: _new_issue({"identifier": "A-1", "status": "Done"}), "no name or type")
+    must_fail(lambda: _new_comment({"id": "c", "body": "b"}), "without its id, createdAt")
+    sent.clear()
+    assert ns.run("save_issue", {"id": "MAREXEC-76", "state": "Waiting on Marco's Team"}) == {}
+    assert sent[-1] == ("Linear_UpdateIssue", {"issue": {"id": U}, "state": {"id": "s-mar"}}), sent[-1]
+    must_fail(lambda: ns.run("save_issue", {"id": "MAREXEC-76", "state": "Waiting on Marco"}), "nothing was sent")  # no near-match guessing
+    must_fail(lambda: ns.run("save_comment", {"issueId": "MAREXEC-76", "id": "c1", "body": "b"}), "nothing was sent")  # never an edit
+    assert [nm for nm, _ in sent].count("Linear_UpdateIssue") == 1, "refused moves send nothing"
+    # Linear's stored text: escapes and issue tags undone before comparing.
+    assert same_text("\\[Joe's agent\\] MAREXEC-5: x", "[Joe's agent] MAREXEC-5: x")
+    assert same_text('see <issue id="x" label="MAREXEC-5" href="h" /> now', "see MAREXEC-5 now")
+    assert not same_text("[Joe's agent] a", "[Joe's agent] b")
+    # posted_id: the one new comment by me, when the text was changed past undoing; never two, never someone else's.
+    there = lambda cs: (lambda: cs)
+    c_me = {"id": "n1", "body": "rewritten", "author": {"id": ME}}
+    assert posted_id({}, there([c_me]), "hi", "A-1", set(), lambda: ME) == "n1"
+    must_fail(lambda: posted_id({}, there([c_me, dict(c_me, id="n2")]), "hi", "A-1", set(), ME), "did not confirm")
+    must_fail(lambda: posted_id({}, there([dict(c_me, author={"id": MAR})]), "hi", "A-1", set(), ME), "did not confirm")
+    must_fail(lambda: posted_id({}, there([c_me]), "hi", "A-1", {"n1"}, ME), "did not confirm")
+    # The doorway: a real Post on a new-set-only connection, through Mcp.call and write().
+    calls = []
+    ap = Mcp.__new__(Mcp)
+    ap.names = Names(lambda: NEWT)
+    ap.raw = lambda nm, a, l=False: (calls.append(nm), raw(nm, a, l))[1]
+    old_in, old_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = io.StringIO("[Joe's agent] MAREXEC-5: reply"), io.StringIO()
+    try:
+        write(_ap.Namespace(post="MAREXEC-76", move=None, status=None, connector="Linear", server=""), ap)
+        printed = sys.stdout.getvalue()
+    finally:
+        sys.stdin, sys.stdout = old_in, old_out
+    assert json.loads(printed) == {"ok": True}, printed
+    assert calls.count("Linear_PostComment") == 1, calls
+    # The same text again (a double click): counted as posted, not posted twice.
+    sys.stdin, sys.stdout = io.StringIO("[Joe's agent] MAREXEC-5: reply"), io.StringIO()
+    try:
+        write(_ap.Namespace(post="MAREXEC-76", move=None, status=None, connector="Linear", server=""), ap)
+        printed = sys.stdout.getvalue()
+    finally:
+        sys.stdin, sys.stdout = old_in, old_out
+    assert json.loads(printed).get("duplicate") is True and calls.count("Linear_PostComment") == 1, (printed, calls)
+    # Review fixes: a non-JSON post reply still confirms; bodies come back cleaned; status objects flatten.
+    assert _new_comment({"id": "c", "createdAt": "T", "author": {"id": "u"}, "body": '\\[Marco\'s agent\\] <issue id="x" label="MAREXEC-101" href="h" /> After-post'})["body"] \
+        == "[Marco's agent] MAREXEC-101 After-post"
+    assert _new_issue({"identifier": "A-1", "status": {"name": "Done", "type": "completed"}})["statusType"] == "completed"
+    must_fail(lambda: _new_issue({"identifier": "A-1", "status": {"name": "Done"}}), "no name or type")
+    assert len(ns.run("list_comments", {"issueId": "MAREXEC-76", "limit": 20})["comments"]) == 61, "a scan reads them all"
+    bad = NewSet("Linear", lambda nm, a, l=False: {"results": [{"id": "T", "name": "Marco - Exec"}]} if nm.endswith("SearchEntities")
+                 else {"issues": [], "page": {"offset": 0}, "totalCount": 9})
+    must_fail(lambda: bad.run("list_issues", {"team": "Marco - Exec", "cursor": "5"}), "ignored skip")
+    lenient = []
+    ns2 = NewSet("Linear", lambda nm, a, l=False: (lenient.append((nm, l)), raw(nm, a, l))[1])
+    ns2.run("save_comment", {"issueId": "MAREXEC-76", "body": "x"})
+    ns2.run("save_issue", {"id": "MAREXEC-76", "state": "Done"})
+    assert [l for nm, l in lenient if nm in ("Linear_PostComment", "Linear_UpdateIssue")] == [True, True], lenient
+    # The newer tools answer with a YAML copy and then a JSON copy: raw() reads the JSON one.
+    two = Mcp.__new__(Mcp)
+    two._rpc = lambda obj: {"result": {"content": [{"type": "text", "text": "entities:\n -\n  id: u1"},
+                                                    {"type": "text", "text": '{"entities": [{"id": "u1"}]}'}]}}
+    assert two.raw("Linear_RetrieveEntities", {}) == {"entities": [{"id": "u1"}]}
+    one = Mcp.__new__(Mcp)
+    one._rpc = lambda obj: {"result": {"content": [{"type": "text", "text": '{"a": 1}'}]}}
+    assert one.raw("Linear_list_issues", {}) == {"a": 1}, "a single-part reply reads as before"
+    three = Mcp.__new__(Mcp)
+    three._rpc = lambda obj: {"result": {"content": [{"type": "text", "text": "user:\n id: u1"}], "structuredContent": {"user": {"id": "u1"}}}}
+    assert three.raw("Linear_GetCurrentUser", {}) == {"user": {"id": "u1"}}, "YAML text with structuredContent: the JSON is read"
+    # Linear's own server (no connector): the same tools by their bare names.
+    BARE = [{"name": x} for x in NEWN]
+    for op in OLD_OPS:
+        assert n(BARE).uses_new(op) and not n([{"name": o} for o in OLD_OPS]).uses_new(op), op
+        assert split(op) == ("", op) and split(f"Linear_{op}") == ("Linear", op), op
+    must_fail(lambda: n([x for x in BARE if x["name"] != "PostComment"]).uses_new("save_comment"), "nothing was sent")
+    bare_calls = []
+    own = Mcp.__new__(Mcp)
+    own.names = Names(lambda: BARE)
+    own.raw = lambda nm, a, l=False: (bare_calls.append(nm), raw("Linear_" + nm, a, l))[1]
+    assert own.call("whoami", {}) == {"user": {"id": ME}} and bare_calls == ["GetCurrentUser"], bare_calls
+    own.call("save_issue", {"id": "MAREXEC-76", "state": "Done"})
+    assert bare_calls[-1] == "UpdateIssue", bare_calls
+    # A Post that Linear took but that is not on the issue must fail, never look done.
+    lost = Mcp.__new__(Mcp)
+    lost.names = Names(lambda: NEWT)
+    lost.raw = lambda nm, a, l=False: {} if nm == "Linear_PostComment" else raw(nm, a, l)
+    sys.stdin = io.StringIO("never lands")
+    try:
+        must_fail(lambda: write(_ap.Namespace(post="MAREXEC-76", move=None, status=None, connector="Linear", server=""), lost), "did not confirm")
+    finally:
+        sys.stdin = old_in
 
 
 if __name__ == "__main__":

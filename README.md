@@ -62,6 +62,11 @@ A band above the prompt box shows how long it has been since you last read, how 
 - Start work reads only its shortlist (at most 8 issues), not the whole column.
 - Posting text that is already on the issue (a double click, a second session) is skipped.
 
+## Linear's two sets of tool names (0.3.1)
+Linear renamed the tools its MCP server offers (`list_issues` became `ListIssues`, `save_comment` became `PostComment`), and a connection gets one set or the other. The script asks once which set it has and works with both, with or without Aperture. Before 0.3.1, a connection on the new set showed "check failed", and Post and Move failed too.
+- **Post** now counts only once the new comment is found on a fresh read of the issue. If you see "Posting on ... failed", look at the issue in Linear before pressing again.
+- **To update:** update the plugin, then restart the session that has the watch on. No new sign-in is needed.
+
 ## Limits
 - If the other side comments on a closed issue without reopening it, you get a toast and a "Just handled" row, not a drafted reply. Reopening the issue pings as usual.
 - A ping can arrive up to 10 minutes after the change.

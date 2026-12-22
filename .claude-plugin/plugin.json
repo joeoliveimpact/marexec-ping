@@ -1,6 +1,6 @@
 {
   "name": "marexec-ping",
-  "version": "0.3.1-marexec.1",
+  "version": "0.4.2-marexec.1",
   "description": "Checks a shared Linear team every few minutes, signed in to Linear as you (or through Aperture), and wakes the watching Claude session when the other side comments or hands an issue back to you.",
   "types": "./types/index.d.ts",
   "userConfig": {

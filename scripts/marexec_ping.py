@@ -281,13 +281,20 @@ class NewSet:
             if args.get("updatedAt"):
                 q["filter"] = {"updatedAt": {"$after": _since_date(args["updatedAt"])}}
             r = self.t("ListIssues", q) or {}
-            items, total = r.get("issues"), r.get("totalCount")
-            if (r.get("page") or {}).get("offset", skip) != skip:
+            items, total, page = r.get("issues"), r.get("totalCount"), r.get("page") or {}
+            if page.get("offset", skip) != skip:
                 raise RuntimeError("ListIssues ignored skip: refusing a page that would repeat")
-            if not isinstance(items, list) or not isinstance(total, int):
-                raise RuntimeError("the ListIssues reply has no issues list or totalCount")
-            nxt = skip + len(items)
-            return {"issues": [_new_issue(i) for i in items], "hasNextPage": bool(items) and nxt < total, "cursor": str(nxt)}
+            nxt = skip + len(items) if isinstance(items, list) else skip
+            # 0.4.3: Linear dropped totalCount for page.hasMore (12-23). Either one says if more follow;
+            # with neither, refuse: a board read in part would look like closed issues.
+            more = page.get("hasMore")
+            if not isinstance(more, bool):
+                more = nxt < total if isinstance(total, int) else None
+            if not isinstance(items, list) or more is None:
+                raise RuntimeError("the ListIssues reply has no issues list, or neither page.hasMore nor totalCount")
+            if more and not items:
+                raise RuntimeError("ListIssues says more follow but gave none: refusing a part of the board")
+            return {"issues": [_new_issue(i) for i in items], "hasNextPage": more, "cursor": str(nxt)}
         if op == "list_comments":
             # Comments come oldest first, in windows: read them all, then give the newest first.
             out, off = [], 0
@@ -1300,6 +1307,22 @@ def names_selftest(must_fail):
     assert q["view"] == {"type": "Team", "teamId": TEAM, "facet": "all"} and q["filter"] == {"updatedAt": {"$after": "2026-12-20"}} and q["limit"] == 50
     must_fail(lambda: NewSet("Linear", lambda nm, a, l=False: {"results": []} if nm.endswith("SearchEntities") else {}).run(
         "list_issues", {"team": "Marco - Exec"}), "0 matches")
+    # 0.4.3: the reply as Linear sends it since 12-23: page.hasMore, no totalCount. The whole board is read.
+    def board(shape):
+        def f(nm, a, l=False):
+            r = raw(nm, a, l)
+            return shape(r, a["skip"]) if nm == "Linear_ListIssues" else r
+        s2, got, c2 = NewSet("Linear", f), [], None
+        while True:
+            pg = s2.run("list_issues", dict({"team": "Marco - Exec", "limit": 250}, **({"cursor": c2} if c2 else {})))
+            got += [i["id"] for i in pg["issues"]]
+            if not pg["hasNextPage"]:
+                return got
+            c2 = pg["cursor"]
+    now = lambda r, sk: {"issues": r["issues"], "page": {**r["page"], "hasMore": sk + 50 < 70}}
+    assert board(now) == [f"MAREXEC-{k}" for k in range(70)], "page.hasMore alone reads every page"
+    must_fail(lambda: board(lambda r, sk: {"issues": r["issues"], "page": r["page"]}), "neither page.hasMore")
+    must_fail(lambda: board(lambda r, sk: {"issues": [], "page": {"offset": sk, "hasMore": True}}), "gave none")
     cs = ns.run("list_comments", {"issueId": "MAREXEC-76", "limit": 20, "orderBy": "createdAt"})["comments"]
     assert len(cs) == 20 and cs[0]["id"] == "c59" and cs[0]["author"]["id"] == MAR, "all windows read, newest first"
     assert len(ns.run("list_comments", {"issueId": "MAREXEC-76", "limit": 250})["comments"]) == 60

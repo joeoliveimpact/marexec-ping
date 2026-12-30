@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3-marexec.1 (2026-12-30)
+- The board loads again. Linear's issue list stopped sending `totalCount` and says `page.hasMore` instead (first seen 12-23), so every check failed and the pane kept its old list with no new issues or comments. The checker now takes either one, and still refuses a reply with neither, or one that says more follow but gives none, so a part of the board is never read as closed issues.
+- After this update the first check gives everything that came in since the last good one, in one go.
+
 ## 0.4.2-marexec.1 (2026-12-22)
 - The pane now matches arrex-ping 0.4.2. Tabs: Mine, Build, All, History and Settings. Rows open to a 4-line decision card or to what it is, the latest comment, who has it and what happens next.
 - The work list loads itself when the board changes; the Start work button is gone.
